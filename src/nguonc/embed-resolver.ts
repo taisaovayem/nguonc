@@ -10,6 +10,7 @@ export interface HlsSessionInput {
   videoHash: string;
   playlistName?: string;
   refererUrl?: string;
+  resourceHeaders?: (url: URL) => Promise<HeadersInit | undefined>;
 }
 
 export interface HlsSessionRefresh {
@@ -41,6 +42,14 @@ interface PlaylistGrant {
   expiresAt: number;
 }
 
+interface StreamAccessGrant {
+  id: string;
+  proof: string;
+  ticket: string;
+  seconds: number;
+  native: boolean;
+}
+
 interface AesGcmEnvelope {
   format: 'aesgcm-v1';
   iv: string;
@@ -65,7 +74,8 @@ export class EmbedResolver {
     if (!embed) return undefined;
 
     try {
-      const refreshed = await this.loadPlaylist(embed.url, embed.hash);
+      const access = new StreamCAccess(embed.url, this.fetcher, this.timeoutMs);
+      const refreshed = await this.loadPlaylist(embed.url, embed.hash, access);
       if (!refreshed) return undefined;
       return this.options.playlistPublisher.createSession({
         ...refreshed,
@@ -73,7 +83,8 @@ export class EmbedResolver {
         refererUrl: embed.url.toString(),
         videoHash: embed.hash,
         decryptPlaylist: (encryptedPlaylist) => decryptPlaylistForVideo(encryptedPlaylist, embed.hash),
-        refresh: () => this.loadPlaylist(embed.url, embed.hash),
+        refresh: () => this.loadPlaylist(embed.url, embed.hash, access),
+        resourceHeaders: (url) => access.headersFor(url),
       });
     } catch {
       return undefined;
@@ -106,15 +117,23 @@ export class EmbedResolver {
     return isStreamBootstrap(bootstrap, embedUrl, videoHash) ? bootstrap : undefined;
   }
 
-  private async loadPlaylist(embedUrl: URL, videoHash: string): Promise<HlsSessionRefresh | undefined> {
+  private async loadPlaylist(embedUrl: URL, videoHash: string, access: StreamCAccess): Promise<HlsSessionRefresh | undefined> {
     const bootstrap = await this.bootstrap(embedUrl, videoHash);
     if (!bootstrap) return undefined;
 
     const grant = validateGrant(bootstrap.preissued);
     if (!grant) return undefined;
 
+    const accessGrant = readAccessGrant(bootstrap.preissued, grant.playlistFormat);
+    if (accessGrant === null || (access.active && !accessGrant)) return undefined;
+    if (accessGrant) access.replace(accessGrant, grant.expiresAt);
+
+    const playlistHeaders = new Headers(streamHeaders(embedUrl));
+    const sessionHeaders = await access.headersFor(new URL(grant.playlist));
+    if (sessionHeaders) new Headers(sessionHeaders).forEach((value, key) => playlistHeaders.set(key, value));
+
     const playlistResponse = await this.fetcher(grant.playlist, {
-      headers: streamHeaders(embedUrl),
+      headers: playlistHeaders,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!playlistResponse.ok) return undefined;
@@ -126,6 +145,100 @@ export class EmbedResolver {
     };
   }
 
+}
+
+class StreamCAccess {
+  private id = '';
+  private proof = '';
+  private ticket = '';
+  private expiresAt = 0;
+  private refreshAt = 0;
+  private renewPromise?: Promise<void>;
+  active = false;
+
+  constructor(
+    private readonly embedUrl: URL,
+    private readonly fetcher: UpstreamFetcher,
+    private readonly timeoutMs: number,
+  ) {}
+
+  replace(grant: StreamAccessGrant, expiresAt: number): void {
+    this.id = grant.id;
+    this.proof = grant.proof;
+    this.ticket = grant.ticket;
+    this.expiresAt = expiresAt;
+    this.refreshAt = Date.now() + Math.max(1_000, (grant.seconds - 15) * 1_000);
+    this.active = true;
+  }
+
+  async headersFor(url: URL): Promise<HeadersInit | undefined> {
+    if (!this.active || url.origin !== this.embedUrl.origin) return undefined;
+    await this.ensureFresh();
+    return {
+      'X-Stream-Proof': this.proof,
+      'X-Stream-Ticket': this.ticket,
+    };
+  }
+
+  private async ensureFresh(): Promise<void> {
+    if (Date.now() < this.refreshAt) return;
+    if (!this.renewPromise) {
+      this.renewPromise = this.renew().finally(() => {
+        this.renewPromise = undefined;
+      });
+    }
+    await this.renewPromise;
+  }
+
+  private async renew(): Promise<void> {
+    const secretBytes = webcrypto.getRandomValues(new Uint8Array(32));
+    const commit = Buffer.from(await webcrypto.subtle.digest('SHA-256', secretBytes)).toString('hex');
+    const secret = Buffer.from(secretBytes).toString('hex');
+    const previousTicket = this.ticket;
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      const headers = new Headers(streamHeaders(this.embedUrl));
+      headers.set('Content-Type', 'application/json');
+      headers.set('X-Stream-Proof', this.proof);
+      headers.set('X-Stream-Ticket', previousTicket);
+      const response = await this.fetcher(this.embedUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'd2_renew',
+          sid: this.id,
+          g1_try: turn,
+          g1: turn === 1 ? commit : secret,
+          referrer: STREAMC_REFERRER,
+          frame_origins: [new URL(STREAMC_REFERRER).origin],
+        }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (!response.ok) {
+        if (turn < 3 && (response.status === 408 || response.status === 409 || response.status >= 500)) continue;
+        throw new Error('StreamC session renewal failed');
+      }
+
+      const payload = await response.json() as unknown;
+      if (!isRecord(payload)
+        || typeof payload.ticket !== 'string'
+        || !/^[a-f0-9]{64}$/.test(payload.ticket)
+        || payload.ticket === previousTicket
+        || typeof payload.seconds !== 'number'
+        || !Number.isInteger(payload.seconds)
+        || payload.seconds <= 0
+        || payload.seconds > 180
+        || payload.expiresAt !== this.expiresAt) {
+        throw new Error('StreamC session renewal returned an invalid ticket');
+      }
+
+      this.ticket = payload.ticket;
+      this.refreshAt = Date.now() + Math.max(1_000, (payload.seconds - 15) * 1_000);
+      return;
+    }
+
+    throw new Error('StreamC session renewal failed');
+  }
 }
 
 function parseEmbedUrl(value: string): { url: URL; hash: string } | undefined {
@@ -235,6 +348,33 @@ function validateGrant(value: unknown): PlaylistGrant | undefined {
   } catch {
     return undefined;
   }
+}
+
+function readAccessGrant(value: unknown, playlistFormat: string | undefined): StreamAccessGrant | undefined | null {
+  if (!isRecord(value) || !('s02d' in value)) return undefined;
+  const grant = value.s02d;
+  if (!isRecord(grant)
+    || typeof grant.id !== 'string'
+    || !/^[a-f0-9]{32}$/.test(grant.id)
+    || typeof grant.proof !== 'string'
+    || !/^[a-f0-9]{64}$/.test(grant.proof)
+    || typeof grant.ticket !== 'string'
+    || !/^[a-f0-9]{64}$/.test(grant.ticket)
+    || typeof grant.seconds !== 'number'
+    || !Number.isInteger(grant.seconds)
+    || grant.seconds <= 0
+    || grant.seconds > 180
+    || typeof grant.native !== 'boolean'
+    || grant.native !== (playlistFormat === 'hls')) {
+    return null;
+  }
+  return {
+    id: grant.id,
+    proof: grant.proof,
+    ticket: grant.ticket,
+    seconds: grant.seconds,
+    native: grant.native,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

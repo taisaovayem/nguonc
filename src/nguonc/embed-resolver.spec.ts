@@ -122,6 +122,50 @@ describe('EmbedResolver', () => {
     expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('origin')).toBe('http://embed.other.example');
     expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('referer')).toBe(embedUrl);
   });
+
+  it('sends StreamC session proof and ticket headers when fetching a protected playlist', async () => {
+    const embedUrl = 'https://embed15.streamc.xyz/embed.php?hash=e98bc48528bc4c91980a653c79e38b16';
+    const signedPlaylistUrl = 'https://embed15.streamc.xyz/signed-playlist-token';
+    const proof = 'a'.repeat(64);
+    const ticket = 'b'.repeat(64);
+    const bootstrap = await encryptBootstrap(embedUrl, {
+      api: embedUrl,
+      video: 'e98bc48528bc4c91980a653c79e38b16',
+      preissued: {
+        playlist: signedPlaylistUrl,
+        playlistFormat: 'aesgcm-v2',
+        issuedAt: 1_800_000_000,
+        expiresAt: 1_800_003_600,
+        s02d: {
+          id: 'c'.repeat(32),
+          proof,
+          ticket,
+          seconds: 180,
+          native: false,
+        },
+      },
+    });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(bootstrap), { status: 200 }))
+      .mockResolvedValueOnce(new Response(await encryptPlaylist('#EXTM3U\n#EXTINF:2,\nsegment.ts\n', 'e98bc48528bc4c91980a653c79e38b16'), { status: 200 }));
+    const playlistPublisher = { createSession: vi.fn(() => 'https://nguonc.taisaovayem.com/hls/session/playlist.m3u8') };
+    const resolver = new EmbedResolver({ fetcher, playlistPublisher });
+
+    await expect(resolver.resolve(embedUrl)).resolves.toBe('https://nguonc.taisaovayem.com/hls/session/playlist.m3u8');
+
+    const playlistHeaders = new Headers(fetcher.mock.calls[1][1]?.headers);
+    expect(playlistHeaders.get('x-stream-proof')).toBe(proof);
+    expect(playlistHeaders.get('x-stream-ticket')).toBe(ticket);
+
+    const session = playlistPublisher.createSession.mock.calls[0][0] as {
+      resourceHeaders?: (url: URL) => Promise<HeadersInit | undefined>;
+    };
+    await expect(session.resourceHeaders?.(new URL(signedPlaylistUrl))).resolves.toEqual({
+      'X-Stream-Proof': proof,
+      'X-Stream-Ticket': ticket,
+    });
+    await expect(session.resourceHeaders?.(new URL('https://cdn.example/segment.ts'))).resolves.toBeUndefined();
+  });
 });
 
 async function encryptBootstrap(embedUrl: string, payload: object): Promise<{ format: string; iv: string; data: string }> {

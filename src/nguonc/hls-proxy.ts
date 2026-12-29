@@ -30,6 +30,7 @@ interface HlsSession {
   refresh: HlsSessionInput['refresh'];
   refreshPromise?: Promise<boolean>;
   decryptPlaylist: HlsSessionInput['decryptPlaylist'];
+  resourceHeaders?: HlsSessionInput['resourceHeaders'];
   resources: Map<string, URL>;
   resourceIds: Map<string, string>;
   rootPlaylist: string;
@@ -101,6 +102,7 @@ export class HlsProxy implements HlsProxyPort {
       referer,
       refresh: input.refresh,
       decryptPlaylist: input.decryptPlaylist,
+      resourceHeaders: input.resourceHeaders,
       resources: new Map(),
       resourceIds: new Map(),
       rootPlaylist: '',
@@ -168,8 +170,12 @@ export class HlsProxy implements HlsProxyPort {
     range?: string,
   ): Promise<HlsProxyResponse> {
 
+    const headers = new Headers(upstreamMediaHeaders(session.referer, range));
+    const extraHeaders = await session.resourceHeaders?.(sourceUrl);
+    if (extraHeaders) new Headers(extraHeaders).forEach((value, key) => headers.set(key, value));
+
     const response = await this.fetcher(sourceUrl, {
-      headers: upstreamMediaHeaders(session.referer, range),
+      headers,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     const body = new Uint8Array(await response.arrayBuffer());

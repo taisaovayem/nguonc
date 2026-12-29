@@ -124,6 +124,29 @@ describe('HlsProxy', () => {
     expect(new Headers(fetcher.mock.calls[0][1]?.headers).get('origin')).toBe('https://embed15.streamc.xyz');
   });
 
+  it('forwards StreamC session headers for embed-origin playlist resources', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response('#EXTM3U\n#EXTINF:2,\nchunk.ts\n', {
+      headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+    }));
+    const proxy = new HlsProxy({
+      publicBaseUrl: 'https://nguonc.taisaovayem.com',
+      fetcher,
+      prefetchSegments: 0,
+      idGenerator: sequence('session', 'nested', 'chunk'),
+    });
+    proxy.createSession({
+      ...sessionInput('#EXTM3U\nhttps://embed15.streamc.xyz/nested.m3u8\n'),
+      resourceHeaders: async (url) => url.origin === 'https://embed15.streamc.xyz'
+        ? { 'X-Stream-Proof': 'proof', 'X-Stream-Ticket': 'ticket' }
+        : undefined,
+    });
+
+    await proxy.getResource('session', 'nested');
+
+    expect(new Headers(fetcher.mock.calls[0][1]?.headers).get('x-stream-proof')).toBe('proof');
+    expect(new Headers(fetcher.mock.calls[0][1]?.headers).get('x-stream-ticket')).toBe('ticket');
+  });
+
   it('uses the source origin as the referer when no embed page URL is provided', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(new Uint8Array([1]), {
       headers: { 'Content-Type': 'video/mp2t' },
